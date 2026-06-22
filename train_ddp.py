@@ -29,6 +29,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from ppo_core import gae_advantages, normalize
+
 try:
     import gymnasium as gym
 except ImportError as exc:  # pragma: no cover - dependency guard
@@ -108,7 +110,7 @@ class ActorCritic(nn.Module):
 # --------------------------------------------------------------------------- #
 # Rollout + PPO update (minimal, single-env per rank)
 # --------------------------------------------------------------------------- #
-def collect_rollout(env, model, device, steps, gamma):
+def collect_rollout(env, model, device, steps, gamma, lam):
     """
     Collect `steps` transitions from this rank's own environment instance.
 
@@ -141,19 +143,29 @@ def collect_rollout(env, model, device, steps, gamma):
         if done:
             obs, _ = env.reset()
 
-    # Discounted returns (simple Monte-Carlo target; no GAE to keep it minimal).
-    returns = []
-    running = 0.0
-    for reward, done in zip(reversed(rew_buf), reversed(done_buf)):
-        running = reward + gamma * running * (0.0 if done else 1.0)
-        returns.insert(0, running)
+    # Bootstrap value for the (possibly truncated) tail of the rollout.
+    with torch.no_grad():
+        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
+        _, last_value = model(obs_t.unsqueeze(0))
+        last_value = float(last_value.squeeze(0).item())
+
+    # GAE advantages + returns are computed by the rank-agnostic core module
+    # (see ppo_core.py). It is plain float math, so the identical code is
+    # covered by the pure-numpy unit test in tests/test_core.py.
+    values_list = [float(v.item()) for v in val_buf]
+    adv_list = gae_advantages(
+        rew_buf, values_list, done_buf, gamma=gamma, lam=lam, last_value=last_value
+    )
+    # Return target = advantage + value baseline (the GAE return).
+    returns_list = [a + v for a, v in zip(adv_list, values_list)]
 
     return {
         "obs": torch.stack(obs_buf),
         "actions": torch.stack(act_buf),
         "logp_old": torch.stack(logp_buf),
         "values": torch.stack(val_buf),
-        "returns": torch.as_tensor(returns, dtype=torch.float32, device=device),
+        "advantages": torch.as_tensor(adv_list, dtype=torch.float32, device=device),
+        "returns": torch.as_tensor(returns_list, dtype=torch.float32, device=device),
     }
 
 
@@ -167,8 +179,9 @@ def ppo_update(model, optimizer, batch, clip=0.2, epochs=4, vf_coef=0.5, ent_coe
     actions = batch["actions"]
     logp_old = batch["logp_old"].detach()
     returns = batch["returns"]
-    adv = (returns - batch["values"].detach())
-    adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+    # Advantages were computed (via GAE) in collect_rollout; whiten them here.
+    # normalize() is the rank-agnostic core helper, shared with the numpy test.
+    adv = normalize(batch["advantages"].detach())
 
     last_loss = 0.0
     for _ in range(epochs):
@@ -225,7 +238,9 @@ def train(args) -> None:
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     for update in range(args.updates):
-        batch = collect_rollout(env, model, device, args.rollout_steps, args.gamma)
+        batch = collect_rollout(
+            env, model, device, args.rollout_steps, args.gamma, args.gae_lambda
+        )
         loss = ppo_update(model, optimizer, batch)
 
         # Aggregate the mean return across ranks just for logging.
@@ -257,6 +272,7 @@ def parse_args():
     p.add_argument("--rollout-steps", type=int, default=256, help="steps per rollout per rank")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--gamma", type=float, default=0.99)
+    p.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--save-path", default="", help="optional checkpoint path (rank 0 only)")
     return p.parse_args()
